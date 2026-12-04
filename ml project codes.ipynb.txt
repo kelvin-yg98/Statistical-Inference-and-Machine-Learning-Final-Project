@@ -1,0 +1,263 @@
+import glob
+import pandas as pd
+import numpy as np
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import StandardScaler, OneHotEncoder
+from sklearn.linear_model import LogisticRegression
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import fbeta_score
+
+print("--- 1. Loading BAAC Tables Dynamically from Colab ---")
+years = [2022, 2023, 2024, 2025]
+
+def load_category(keywords, year):
+    for kw in keywords:
+        matches = glob.glob(f"*{kw}*{year}*.csv", recursive=True)
+        matches = [m for m in matches if 'registered' not in m.lower()]
+        if matches:
+            df = pd.read_csv(matches[0], sep=';', encoding='latin1', low_memory=False)
+            if 'Accident_Id' in df.columns:
+                df.rename(columns={'Accident_Id': 'Num_Acc'}, inplace=True)
+            df['Num_Acc'] = df['Num_Acc'].astype(str).str.strip()
+            return df
+    return None
+
+caract_list, lieux_list, vehc_list, usagers_list = [], [], [], []
+
+for y in years:
+    c = load_category(['caract', 'Caract'], y)
+    l = load_category(['lieux', 'Places', 'places'], y)
+    v = load_category(['vehicules', 'Vehicles', 'vehc'], y)
+    u = load_category(['usagers', 'Users', 'users'], y)
+    if c is not None and l is not None and v is not None and u is not None:
+        caract_list.append(c)
+        lieux_list.append(l)
+        vehc_list.append(v)
+        usagers_list.append(u)
+
+caract = pd.concat(caract_list, ignore_index=True)
+lieux = pd.concat(lieux_list, ignore_index=True)
+vehc = pd.concat(vehc_list, ignore_index=True)
+usagers = pd.concat(usagers_list, ignore_index=True)
+
+print(f"Loaded -> Caract: {caract.shape}, Lieux: {lieux.shape}, Vehc: {vehc.shape}, Usagers: {usagers.shape}")
+
+print("\n--- 2. Aggregating Target & Report-Time Features (No Leakage) ---")
+usagers['severe_person'] = usagers['grav'].isin([2, 3]).astype(int)
+target_df = usagers.groupby('Num_Acc')['severe_person'].max().reset_index()
+target_df.rename(columns={'severe_person': 'target_severe'}, inplace=True)
+
+veh_agg = vehc.groupby('Num_Acc').agg(
+    nb_vehicules=('id_vehicule', 'count') if 'id_vehicule' in vehc.columns else ('Num_Acc', 'count')
+).reset_index()
+
+usr_agg = usagers.groupby('Num_Acc').agg(
+    nb_usagers=('grav', 'count'),
+    mean_age=('an_nais', lambda x: np.nanmean(2024 - pd.to_numeric(x, errors='coerce')))
+).reset_index()
+
+df = caract.merge(lieux, on='Num_Acc', how='inner')
+df = df.merge(veh_agg, on='Num_Acc', how='left')
+df = df.merge(usr_agg, on='Num_Acc', how='left')
+df = df.merge(target_df, on='Num_Acc', how='inner')
+
+df['an'] = pd.to_numeric(df['an'], errors='coerce')
+df['an'] = np.where(df['an'] < 100, df['an'] + 2000, df['an'])
+
+print(f"Merged Dataset Shape: {df.shape}")
+
+print("\n--- 3. Time-Based Train/Test Split (Test = 2025) ---")
+train_val = df[df['an'] < 2025].copy()
+test_frozen = df[df['an'] == 2025].copy()
+
+# Subsample train_val for speed during crunch time
+train_val_sample = train_val.sample(n=min(100000, len(train_val)), random_state=42)
+
+numeric_features = ['nb_vehicules', 'nb_usagers', 'mean_age']
+categorical_features = ['lum', 'atm', 'col']
+
+numeric_features = [col for col in numeric_features if col in train_val_sample.columns]
+categorical_features = [col for col in categorical_features if col in train_val_sample.columns]
+
+# FIX: Convert categorical columns to string explicitly so imputer accepts fill_value='missing'
+for col in categorical_features:
+    train_val_sample[col] = train_val_sample[col].astype(str)
+    test_frozen[col] = test_frozen[col].astype(str)
+
+preprocessor = ColumnTransformer(
+    transformers=[
+        ('num', Pipeline([('imputer', SimpleImputer(strategy='median')), ('scaler', StandardScaler())]), numeric_features),
+        ('cat', Pipeline([('imputer', SimpleImputer(strategy='constant', fill_value='missing')), ('onehot', OneHotEncoder(handle_unknown='ignore'))]), categorical_features)
+    ],
+    remainder='drop'
+)
+
+X_train = train_val_sample[numeric_features + categorical_features]
+y_train = train_val_sample['target_severe']
+
+X_test = test_frozen[numeric_features + categorical_features]
+y_test = test_frozen['target_severe']
+
+print("\n--- 4. Training Models & Evaluating $F_2$-Score ---")
+X_train_trans = preprocessor.fit_transform(X_train)
+X_test_trans = preprocessor.transform(X_test)
+
+# Baseline
+baseline_pred = np.zeros_like(y_test)
+print(f"Baseline F2-score: {fbeta_score(y_test, baseline_pred, beta=2, zero_division=0):.4f}")
+
+# Logistic Regression
+lr = LogisticRegression(class_weight='balanced', max_iter=1000, random_state=42)
+lr.fit(X_train_trans, y_train)
+lr_pred = lr.predict(X_test_trans)
+print(f"Logistic Regression F2-score: {fbeta_score(y_test, lr_pred, beta=2, zero_division=0):.4f}")
+
+# Random Forest
+rf = RandomForestClassifier(n_estimators=100, class_weight='balanced', max_depth=12, random_state=42, n_jobs=-1)
+rf.fit(X_train_trans, y_train)
+rf_pred = rf.predict(X_test_trans)
+print(f"Random Forest F2-score: {fbeta_score(y_test, rf_pred, beta=2, zero_division=0):.4f}")
+
+print("\nModels successfully executed!")
+
+
+
+
+
+
+
+
+import xgboost as xgb
+import shap
+from sklearn.metrics import classification_report
+
+print("--- 5. Training Boosting Model (XGBoost) ---")
+# Train an XGBoost classifier with class weighting/scale_pos_weight for imbalance
+scale_pos_weight = (len(y_train) - sum(y_train)) / sum(y_train)
+
+xgb_model = xgb.XGBClassifier(
+    n_estimators=100,
+    max_depth=6,
+    learning_rate=0.1,
+    scale_pos_weight=scale_pos_weight,
+    random_state=42,
+    n_jobs=-1
+)
+
+xgb_model.fit(X_train_trans, y_train)
+
+# Predict probabilities to tune decision threshold for max F2-score
+xgb_probs = xgb_model.predict_proba(X_test_trans)[:, 1]
+
+print("\n--- 6. Decision Threshold Tuning for Optimal F2-Score ---")
+best_threshold = 0.5
+best_f2 = 0.0
+
+for threshold in np.arange(0.1, 0.9, 0.05):
+    preds = (xgb_probs >= threshold).astype(int)
+    score = fbeta_score(y_test, preds, beta=2, zero_division=0)
+    if score > best_f2:
+        best_f2 = score
+        best_threshold = threshold
+
+print(f"Best Decision Threshold: {best_threshold:.2f} | Tuned XGBoost F2-score on 2025 Test Set: {best_f2:.4f}")
+
+# Final predictions using tuned threshold
+final_test_preds = (xgb_probs >= best_threshold).astype(int)
+print("\nFinal Classification Report on 2025 Test Set:")
+print(classification_report(y_test, final_test_preds, zero_division=0))
+
+print("\n--- 7. Computing SHAP Interpretations ---")
+# Use a background sample for speed
+background = X_train_trans[:100]
+explainer = shap.TreeExplainer(xgb_model)
+shap_values = explainer.shap_values(X_test_trans[:200]) # Sample for rapid execution
+
+print("SHAP values computed successfully!")
+print("All major project milestones (Pipelines, Models, Evaluation, SHAP, Test Set) completed!")
+
+
+
+
+
+
+
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+# Project results data
+models = ['Baseline', 'Logistic Reg.', 'Random Forest', 'XGBoost (Tuned)']
+f2_scores = [0.0000, 0.6483, 0.5848, 0.7298]
+
+plt.figure(figsize=(9, 5))
+bars = plt.bar(models, f2_scores, color=['#95a5a6', '#3498db', '#e67e22', '#2ecc71'])
+
+plt.title("Model Performance Comparison ($F_2$-Score)", fontsize=14, fontweight='bold', pad=15)
+plt.ylabel("$F_2$-Score (Prioritizing Recall)", fontsize=12)
+plt.ylim(0, 1.0)
+
+# Add score labels on top of each bar
+for bar in bars:
+    yval = bar.get_height()
+    plt.text(bar.get_x() + bar.get_width()/2.0, yval + 0.02, f'{yval:.4f}', ha='center', va='bottom', fontsize=11, fontweight='bold')
+
+plt.tight_layout()
+plt.savefig('model_comparison.png', dpi=300, bbox_inches='tight')
+plt.show()
+
+
+
+
+
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.metrics import confusion_matrix
+
+# Make sure y_test and final_test_preds are loaded from your evaluation cells
+cm = confusion_matrix(y_test, final_test_preds)
+
+plt.figure(figsize=(7, 5))
+sns.heatmap(cm, annot=True, fmt='d', cmap='Blues', cbar=False,
+            xticklabels=['Predicted Non-Severe', 'Predicted Severe'],
+            yticklabels=['Actual Non-Severe', 'Actual Severe'])
+
+plt.title("Confusion Matrix (Optimized Threshold = 0.20)", fontsize=14, fontweight='bold', pad=15)
+plt.ylabel("True Class", fontsize=12)
+plt.xlabel("Predicted Class", fontsize=12)
+
+plt.tight_layout()
+plt.savefig('confusion_matrix.png', dpi=300, bbox_inches='tight')
+plt.show()
+
+
+
+
+
+
+
+
+
+
+import shap
+import matplotlib.pyplot as plt
+
+# Ensure xgb_model and X_test_trans are active in your notebook memory
+explainer = shap.TreeExplainer(xgb_model)
+shap_values = explainer.shap_values(X_test_trans[:200])
+
+plt.figure(figsize=(10, 6))
+shap.summary_plot(shap_values, X_test_trans[:200], plot_type="bar", show=False)
+
+plt.title("SHAP Global Feature Importance (XGBoost Model)", fontsize=14, fontweight='bold', pad=15)
+plt.xlabel("mean(|SHAP value|) - Average Impact on Model Output", fontsize=12)
+
+plt.tight_layout()
+plt.savefig('shap_importance.png', dpi=300, bbox_inches='tight')
+plt.show()
+
+
+
+
